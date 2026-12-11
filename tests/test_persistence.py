@@ -164,3 +164,42 @@ def test_a_live_session_is_served_from_memory_not_the_database(wired, webm, monk
             assert count >= 1
             ws.send_text("stop")
             ws.receive_json()
+
+
+def _crash_mid_capture(session_id: str, pcm_seconds: float, line_end: float = 0.5) -> None:
+    """What a reboot mid-meeting leaves: a session stuck transcribing, a line, its PCM."""
+    from backend.incremental import Segment
+    from backend.models import Session
+
+    store = app_module.store
+    session = Session(session_id=session_id, status="transcribing", language="pt")
+    store.save_session(session)
+    store.replace_segments(session_id, [Segment(start=0.0, end=line_end, text="first words")])
+    (config.DATA_DIR / f"{session_id}.pcm").write_bytes(b"\0\0" * int(16000 * pcm_seconds))
+
+
+def test_a_capture_cut_by_a_reboot_is_finished_on_the_next_start(wired):
+    with TestClient(app_module.app):
+        _crash_mid_capture("crashed", pcm_seconds=2.0)
+
+    with TestClient(app_module.app) as client:
+        status = wait_until(
+            lambda: client.get("/api/sessions/crashed").json()["status"] == "stopped"
+        )
+        body = client.get("/api/sessions/crashed/transcript").json()
+
+    assert status, "an interrupted capture stayed unfinished"
+    assert "ship on friday" in body["full_text"]  # transcribed again from its audio
+    assert not (wired / "crashed.pcm").exists()  # and its audio is gone
+
+
+def test_an_interrupted_resumed_capture_keeps_its_stored_lines(wired):
+    with TestClient(app_module.app):
+        _crash_mid_capture("resumed-crash", pcm_seconds=2.0, line_end=60.0)  # PCM shorter than its lines
+
+    with TestClient(app_module.app) as client:
+        wait_until(lambda: client.get("/api/sessions/resumed-crash").json()["status"] == "stopped")
+        body = client.get("/api/sessions/resumed-crash/transcript").json()
+
+    assert body["full_text"].strip() == "first words"
+    assert not (wired / "resumed-crash.pcm").exists()

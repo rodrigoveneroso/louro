@@ -21,7 +21,7 @@ from .exporter import export_path, export_session, remove_export
 from .hooks import run_on_export
 from .incremental import IncrementalTranscriber, Segment
 from .models import ChatMessage, Note, Session
-from .pcm_store import PcmStore
+from .pcm_store import BYTES_PER_SAMPLE, SAMPLE_RATE, PcmStore
 from .pipeline import SessionPipeline
 from .refine import final_beam_size, final_model, transcribe_recording
 from .retention import should_discard, worth_keeping
@@ -73,9 +73,10 @@ async def lifespan(_app: FastAPI):
     sessions.clear()
     sessions.update(store.load_sessions())
     # nothing is capturing yet, so anything left mid-flight died with the last process
+    interrupted: list[tuple[Session, Path | None]] = []
     for session in sessions.values():
         if session.status in ("streaming", "transcribing"):
-            session.status = "interrupted"
+            interrupted.append((session, _close_interrupted(session)))
         elif session.status == "refining":
             # the second pass died with the process: the live transcript stands, and the
             # audio it was reading must not outlive it
@@ -83,6 +84,8 @@ async def lifespan(_app: FastAPI):
             store.save_session(session)
             (config.DATA_DIR / f"{session.session_id}.pcm").unlink(missing_ok=True)
     logger.info("Loaded %d session(s) from %s", len(sessions), config.DB_PATH)
+    for session, pcm_path in interrupted:
+        _background(_recover(session, pcm_path))
     if config.PRELOAD:
         # off the event loop: the API answers while Whisper loads
         threading.Thread(target=_preload_model, name="preload", daemon=True).start()
@@ -687,6 +690,61 @@ async def _refine(session: Session, pcm_path: Path, language: str | None) -> Non
     segments = store.load_segments(session_id)
     session.status = "stopped"
     session.transcript_segments = len(segments)
+    store.save_session(session)
+    _on_export(session, _export(session, segments))
+
+
+def _close_interrupted(session: Session) -> Path | None:
+    """A capture the last process died in (a reboot, a crash): what is left of its audio.
+
+    Its working PCM, when still on disk, is returned only if it covers every stored line,
+    so it can be transcribed again whole; a resumed capture's PCM holds only its last
+    stretch, and its stored lines are kept as they are instead.
+    """
+    session.status = "interrupted"
+    pcm_path = config.DATA_DIR / f"{session.session_id}.pcm"
+    if not pcm_path.exists():
+        return None
+    stat = pcm_path.stat()
+    duration = stat.st_size / (SAMPLE_RATE * BYTES_PER_SAMPLE)
+    session.stopped_at = session.stopped_at or dt.datetime.fromtimestamp(stat.st_mtime).isoformat(
+        timespec="seconds"
+    )
+    segments = store.load_segments(session.session_id)
+    if segments and max(s.end for s in segments) > duration + 1.0:
+        pcm_path.unlink(missing_ok=True)
+        return None
+    session.duration_sec = round(max(session.duration_sec or 0.0, duration), 2)
+    return pcm_path
+
+
+async def _recover(session: Session, pcm_path: Path | None) -> None:
+    """Finish an interrupted capture: transcribe its audio again if any is left, then
+    export it like any other meeting, so it never stays "transcribing" for good."""
+    session_id = session.session_id
+    try:
+        if pcm_path is not None:
+            language = session.language or config.LANGUAGE or None
+            make = _make_final_transcribe_fn if final_model() else _make_transcribe_fn
+            transcribe = await asyncio.to_thread(make, language)
+            segments = await asyncio.to_thread(transcribe_recording, pcm_path, transcribe)
+            if segments and store.replace_segments(session_id, segments, unless_edited=True):
+                logger.info("Recovered %s from its audio: %d segments", session_id, len(segments))
+    except Exception:
+        logger.exception("Could not transcribe %s again, keeping what was stored", session_id)
+    finally:
+        if pcm_path is not None:
+            pcm_path.unlink(missing_ok=True)
+
+    segments = store.load_segments(session_id)
+    chat_messages = store.load_chat_messages(session_id)
+    session.transcript_segments = len(segments)
+    if not session.duration_sec and segments:
+        session.duration_sec = round(max(s.end for s in segments), 2)
+    if not worth_keeping(session, segments, has_chat=bool(chat_messages)):
+        _discard(session)
+        return
+    session.status = "stopped"
     store.save_session(session)
     _on_export(session, _export(session, segments))
 
