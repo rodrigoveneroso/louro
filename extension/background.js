@@ -442,6 +442,27 @@ async function onCaptureFinished(result = {}) {
   await closeOffscreen();
 }
 
+// The recorder lives in the offscreen document, which dies with the browser (a reboot,
+// a crash, the extension reloaded). A capture still marked as running or finishing
+// without one can never report back, and the popup would say "finishing" for good:
+// release it, and the backend finishes that transcript on its own next start.
+async function releaseOrphanedCapture() {
+  const { activeSessionId, finishingSessionId } = await chrome.storage.local.get([
+    'activeSessionId',
+    'finishingSessionId',
+  ]);
+  if (!activeSessionId && !finishingSessionId) return;
+  if (await offscreenExists()) return;
+  await onCaptureFinished({ status: 'interrupted' });
+}
+
+chrome.runtime.onStartup.addListener(() => {
+  releaseOrphanedCapture().catch(() => {});
+});
+chrome.runtime.onInstalled.addListener(() => {
+  releaseOrphanedCapture().catch(() => {});
+});
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   // offscreen and side panel traffic is addressed elsewhere
   if (message?.target && message.target !== 'background') return;

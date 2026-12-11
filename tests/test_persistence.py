@@ -164,3 +164,105 @@ def test_a_live_session_is_served_from_memory_not_the_database(wired, webm, monk
             assert count >= 1
             ws.send_text("stop")
             ws.receive_json()
+
+
+def _crash_mid_capture(
+    session_id: str, pcm_seconds: float, line_end: float = 0.5, offset: float = 0.0
+) -> None:
+    """What a reboot mid-meeting leaves: a session stuck transcribing, a line, its PCM."""
+    from backend.incremental import Segment
+    from backend.models import Session
+
+    store = app_module.store
+    session = Session(session_id=session_id, status="transcribing", language="pt")
+    store.save_session(session)
+    store.replace_segments(session_id, [Segment(start=0.0, end=line_end, text="first words")])
+    pcm = config.DATA_DIR / f"{session_id}.pcm"
+    pcm.write_bytes(b"\0\0" * int(16000 * pcm_seconds))
+    if offset:
+        (config.DATA_DIR / f"{session_id}.pcm.offset").write_text(str(offset))
+
+
+@pytest.fixture
+def no_grace(monkeypatch):
+    monkeypatch.setattr(app_module, "RECOVER_GRACE_SEC", 0.0)
+
+
+def _status(client, session_id):
+    return client.get(f"/api/sessions/{session_id}").json()["status"]
+
+
+def test_a_capture_cut_by_a_reboot_is_finished_on_the_next_start(wired, no_grace):
+    with TestClient(app_module.app):
+        _crash_mid_capture("crashed", pcm_seconds=2.0)
+
+    with TestClient(app_module.app) as client:
+        finished = wait_until(lambda: _status(client, "crashed") == "stopped")
+        body = client.get("/api/sessions/crashed/transcript").json()
+        session = client.get("/api/sessions/crashed").json()
+
+    assert finished, "an interrupted capture stayed unfinished"
+    assert body["full_text"].strip() == "we agreed to ship on friday"  # heard again
+    assert session["duration_sec"] == 2.0
+    assert not list(wired.glob("crashed*.pcm*"))  # and its audio is gone
+
+
+def test_a_resumed_stretch_is_recovered_after_the_lines_before_it(wired, no_grace):
+    with TestClient(app_module.app):
+        _crash_mid_capture("resumed-crash", pcm_seconds=2.0, line_end=60.0, offset=120.0)
+
+    with TestClient(app_module.app) as client:
+        finished = wait_until(lambda: _status(client, "resumed-crash") == "stopped")
+        segments = client.get("/api/sessions/resumed-crash/transcript").json()["segments"]
+
+    assert finished
+    assert [(s["text"], s["start"]) for s in segments] == [
+        ("first words", 0.0),
+        ("we agreed to ship on friday", 120.0),
+    ]
+
+
+def test_a_short_interrupted_capture_is_kept_not_discarded(wired, no_grace, monkeypatch):
+    monkeypatch.setenv("LOURO_MIN_DURATION_SEC", "30")
+    with TestClient(app_module.app):
+        _crash_mid_capture("short", pcm_seconds=2.0)
+
+    with TestClient(app_module.app) as client:
+        assert wait_until(lambda: _status(client, "short") == "stopped")
+
+
+def test_a_capture_resumed_by_the_extension_is_not_recovered(wired, webm, monkeypatch):
+    """Only the backend restarted: the recorder comes back and the meeting goes on."""
+    monkeypatch.setattr(app_module, "RECOVER_GRACE_SEC", 0.3)
+    with TestClient(app_module.app):
+        _crash_mid_capture("live", pcm_seconds=2.0)
+
+    with TestClient(app_module.app) as client:
+        resume_ms = time.time() * 1000
+        with client.websocket_connect(f"/ws/audio?session=live&resume={resume_ms}") as ws:
+            ws.receive_json()
+            time.sleep(0.6)  # past the grace: the recovery must leave the live capture alone
+            assert (wired / "live.pcm").exists()
+            assert _status(client, "live") == "streaming"
+            ws.send_bytes(webm)
+            ws.send_text("stop")
+            assert ws.receive_json()["type"] == "complete"
+        text = client.get("/api/sessions/live/transcript").json()["full_text"]
+
+    assert "first words" in text  # the lines from before the restart stayed
+    assert not list(wired.glob("live*.pcm*"))
+
+
+def test_a_recovery_cut_by_a_shutdown_keeps_its_audio_for_the_next_start(wired, monkeypatch):
+    monkeypatch.setattr(app_module, "RECOVER_GRACE_SEC", 60.0)
+    with TestClient(app_module.app):
+        _crash_mid_capture("again", pcm_seconds=2.0)
+
+    with TestClient(app_module.app):
+        pass  # stopped before the recovery ran
+
+    assert (wired / "again.recover.pcm").exists()
+    monkeypatch.setattr(app_module, "RECOVER_GRACE_SEC", 0.0)
+    with TestClient(app_module.app) as client:
+        assert wait_until(lambda: _status(client, "again") == "stopped")
+        assert "ship on friday" in client.get("/api/sessions/again/transcript").json()["full_text"]

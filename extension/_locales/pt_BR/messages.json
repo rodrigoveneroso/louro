@@ -87,6 +87,12 @@
   "popupLostBackend": {
     "message": "⚠️ A gravação parou: o backend ficou fora do ar"
   },
+  "popupInterrupted": {
+    "message": "⚠️ A gravação foi interrompida"
+  },
+  "popupInterruptedDetail": {
+    "message": "o Chrome ou a extensão reiniciou no meio; o backend termina o que foi gravado"
+  },
   "popupAuto": {
     "message": "Iniciar e parar junto com a chamada (Google Meet)"
   },

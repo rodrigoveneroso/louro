@@ -122,6 +122,9 @@ function renderLast(last) {
   } else if (last.status === 'backend_lost') {
     headline.textContent = t('popupLostBackend');
     detail.textContent = '';
+  } else if (last.status === 'interrupted') {
+    headline.textContent = t('popupInterrupted');
+    detail.textContent = t('popupInterruptedDetail');
   } else {
     headline.textContent = t('popupIdle');
     detail.textContent = '';
