@@ -37,6 +37,9 @@ logger = logging.getLogger(__name__)
 
 # how long a resumed capture waits for the dropped one to finish its final pass
 RESUME_WAIT_SEC = 120.0
+# how long an interrupted capture is left for the extension to resume it before it is
+# finished here: the recorder retries for about five and a half minutes (offscreen.js)
+RECOVER_GRACE_SEC = 360.0
 # what one request may carry
 _MAX_SPEAKER_EVENTS = 500
 _MAX_MEETING_FIELD = 200
@@ -73,10 +76,11 @@ async def lifespan(_app: FastAPI):
     sessions.clear()
     sessions.update(store.load_sessions())
     # nothing is capturing yet, so anything left mid-flight died with the last process
-    interrupted: list[tuple[Session, Path | None]] = []
+    interrupted: list[Session] = []
     for session in sessions.values():
-        if session.status in ("streaming", "transcribing"):
-            interrupted.append((session, _close_interrupted(session)))
+        if session.status in ("streaming", "transcribing", "interrupted"):
+            _close_interrupted(session)
+            interrupted.append(session)
         elif session.status == "refining":
             # the second pass died with the process: the live transcript stands, and the
             # audio it was reading must not outlive it
@@ -84,14 +88,20 @@ async def lifespan(_app: FastAPI):
             store.save_session(session)
             (config.DATA_DIR / f"{session.session_id}.pcm").unlink(missing_ok=True)
     logger.info("Loaded %d session(s) from %s", len(sessions), config.DB_PATH)
-    for session, pcm_path in interrupted:
-        _background(_recover(session, pcm_path))
+    for session in interrupted:
+        task = asyncio.get_running_loop().create_task(_recover(session))
+        _recoveries.add(task)
+        task.add_done_callback(_recoveries.discard)
     if config.PRELOAD:
         # off the event loop: the API answers while Whisper loads
         threading.Thread(target=_preload_model, name="preload", daemon=True).start()
     try:
         yield
     finally:
+        # a recovery cut short keeps its audio and is tried again on the next start
+        for task in list(_recoveries):
+            task.cancel()
+        await asyncio.gather(*_recoveries, return_exceptions=True)
         store.close()
         store = None
 
@@ -502,6 +512,12 @@ async def ws_audio(websocket: WebSocket):
             language=language,
         )
         resumed.discard(session_id)
+    # where the PCM on disk starts in the session, for a recovery after a crash
+    offset_path = _offset_path(pcm_path)
+    if offset > 0:
+        offset_path.write_text(f"{offset}")
+    else:
+        offset_path.unlink(missing_ok=True)
     sessions[session_id] = session
     store.save_session(session)
     done = capture_done[session_id] = asyncio.Event()
@@ -590,6 +606,7 @@ async def ws_audio(websocket: WebSocket):
         live_events.pop(session_id, None)
         # Audio is never kept: the PCM is only a working file, removed now or, when a
         # second pass is due, as soon as that pass has read it.
+        _offset_path(pcm_path).unlink(missing_ok=True)
         if not refining:
             pcm_path.unlink(missing_ok=True)
             vocabularies.pop(session_id, None)
@@ -649,6 +666,8 @@ def _on_export(session: Session, path: Path | None) -> None:
 
 # tasks running after their capture handler returned; kept so they are not collected
 _tasks: set[asyncio.Task] = set()
+# recoveries of interrupted captures, cancelled at shutdown
+_recoveries: set[asyncio.Task] = set()
 
 
 def _background(coroutine) -> None:
@@ -694,59 +713,107 @@ async def _refine(session: Session, pcm_path: Path, language: str | None) -> Non
     _on_export(session, _export(session, segments))
 
 
-def _close_interrupted(session: Session) -> Path | None:
-    """A capture the last process died in (a reboot, a crash): what is left of its audio.
+def _offset_path(pcm_path: Path) -> Path:
+    """Where the session time at which a PCM starts is kept, when it is not 0."""
+    return pcm_path.with_name(pcm_path.name + ".offset")
 
-    Its working PCM, when still on disk, is returned only if it covers every stored line,
-    so it can be transcribed again whole; a resumed capture's PCM holds only its last
-    stretch, and its stored lines are kept as they are instead.
+
+def _recovery_path(session_id: str) -> Path:
+    return config.DATA_DIR / f"{session_id}.recover.pcm"
+
+
+def _close_interrupted(session: Session) -> None:
+    """A capture the last process died in (a reboot, a crash): set its audio aside.
+
+    The PCM moves out of the way of a resumed capture, which starts a new one under the
+    usual name, and the session is saved as interrupted, so a recovery cut short by the
+    next shutdown is tried again on the start after it.
     """
     session.status = "interrupted"
     pcm_path = config.DATA_DIR / f"{session.session_id}.pcm"
-    if not pcm_path.exists():
-        return None
-    stat = pcm_path.stat()
-    duration = stat.st_size / (SAMPLE_RATE * BYTES_PER_SAMPLE)
-    session.stopped_at = session.stopped_at or dt.datetime.fromtimestamp(stat.st_mtime).isoformat(
-        timespec="seconds"
-    )
-    segments = store.load_segments(session.session_id)
-    if segments and max(s.end for s in segments) > duration + 1.0:
-        pcm_path.unlink(missing_ok=True)
-        return None
-    session.duration_sec = round(max(session.duration_sec or 0.0, duration), 2)
-    return pcm_path
+    recovery = _recovery_path(session.session_id)
+    if pcm_path.exists():
+        pcm_path.replace(recovery)
+        offset = _offset_path(pcm_path)
+        if offset.exists():
+            offset.replace(_offset_path(recovery))
+    if recovery.exists() and not session.stopped_at:
+        session.stopped_at = dt.datetime.fromtimestamp(recovery.stat().st_mtime).isoformat(
+            timespec="seconds"
+        )
+    store.save_session(session)
 
 
-async def _recover(session: Session, pcm_path: Path | None) -> None:
-    """Finish an interrupted capture: transcribe its audio again if any is left, then
-    export it like any other meeting, so it never stays "transcribing" for good."""
-    session_id = session.session_id
+def _read_offset(pcm_path: Path) -> float:
     try:
-        if pcm_path is not None:
-            language = session.language or config.LANGUAGE or None
+        return max(0.0, float(_offset_path(pcm_path).read_text()))
+    except (OSError, ValueError):
+        return 0.0
+
+
+def _forget_recovery(session_id: str) -> None:
+    recovery = _recovery_path(session_id)
+    recovery.unlink(missing_ok=True)
+    _offset_path(recovery).unlink(missing_ok=True)
+
+
+def _still_interrupted(session: Session) -> bool:
+    """False once the extension resumed the capture: it is live again, not ours."""
+    sid = session.session_id
+    return session.status == "interrupted" and sid not in pipelines and sessions.get(sid) is session
+
+
+async def _recover(session: Session) -> None:
+    """Finish an interrupted capture, so it never stays "transcribing" for good.
+
+    It first waits for the extension to resume it, as it does when only the backend went
+    away. Otherwise the audio left on disk is transcribed again, from where that stretch
+    starts in the session, and the meeting is exported like any other. Nothing is
+    discarded here: a dropped capture is never judged too short (see retention.py).
+    """
+    session_id = session.session_id
+    await asyncio.sleep(RECOVER_GRACE_SEC)
+    if not _still_interrupted(session):
+        _forget_recovery(session_id)  # resumed: the live capture carries on from here
+        return
+
+    recovery = _recovery_path(session_id)
+    if recovery.exists():
+        offset = _read_offset(recovery)
+        audio_end = offset + recovery.stat().st_size / (SAMPLE_RATE * BYTES_PER_SAMPLE)
+        session.duration_sec = round(max(session.duration_sec or 0.0, audio_end), 2)
+        language = session.language or config.LANGUAGE or None
+        try:
             make = _make_final_transcribe_fn if final_model() else _make_transcribe_fn
             transcribe = await asyncio.to_thread(make, language)
-            segments = await asyncio.to_thread(transcribe_recording, pcm_path, transcribe)
-            if segments and store.replace_segments(session_id, segments, unless_edited=True):
-                logger.info("Recovered %s from its audio: %d segments", session_id, len(segments))
-    except Exception:
-        logger.exception("Could not transcribe %s again, keeping what was stored", session_id)
-    finally:
-        if pcm_path is not None:
-            pcm_path.unlink(missing_ok=True)
+            heard = await asyncio.to_thread(transcribe_recording, recovery, transcribe)
+        except Exception:
+            logger.exception("Could not transcribe %s again, keeping what was stored", session_id)
+            heard = []
+        if not _still_interrupted(session):
+            _forget_recovery(session_id)
+            return
+        if heard:
+            for segment in heard:
+                segment.start += offset
+                segment.end += offset
+            # the lines before this stretch came from earlier stretches no longer on disk
+            kept = [s for s in store.load_segments(session_id) if s.start < offset]
+            if store.replace_segments(session_id, kept + heard, unless_edited=True):
+                logger.info("Recovered %s from its audio: %d segments", session_id, len(heard))
+            else:
+                logger.info("Kept the stored transcript of %s: you edited it", session_id)
 
     segments = store.load_segments(session_id)
-    chat_messages = store.load_chat_messages(session_id)
     session.transcript_segments = len(segments)
-    if not session.duration_sec and segments:
-        session.duration_sec = round(max(s.end for s in segments), 2)
-    if not worth_keeping(session, segments, has_chat=bool(chat_messages)):
-        _discard(session)
-        return
+    if segments:
+        session.duration_sec = round(max(session.duration_sec or 0.0, segments[-1].end), 2)
     session.status = "stopped"
     store.save_session(session)
-    _on_export(session, _export(session, segments))
+    # only now: a recovery cancelled by a shutdown keeps its audio for the next start
+    _forget_recovery(session_id)
+    if segments or store.load_chat_messages(session_id):
+        _on_export(session, _export(session, segments))
 
 
 def _discard(session: Session) -> None:
