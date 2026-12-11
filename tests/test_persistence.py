@@ -195,7 +195,8 @@ def test_a_capture_cut_by_a_reboot_is_finished_on_the_next_start(wired):
 
 def test_an_interrupted_resumed_capture_keeps_its_stored_lines(wired):
     with TestClient(app_module.app):
-        _crash_mid_capture("resumed-crash", pcm_seconds=2.0, line_end=60.0)  # PCM shorter than its lines
+        # its PCM is shorter than its lines: only the last stretch was on disk
+        _crash_mid_capture("resumed-crash", pcm_seconds=2.0, line_end=60.0)
 
     with TestClient(app_module.app) as client:
         wait_until(lambda: client.get("/api/sessions/resumed-crash").json()["status"] == "stopped")
